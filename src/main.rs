@@ -1,5 +1,9 @@
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+
+// ================= 1. 数据结构定义 =================
 
 // 我们需要知道这条数据是正常的键值对，还是一个“删除标记”
 // 在追加日志模型中，删除并不是去磁盘上把旧数据抹掉，而是追加一条“删除标记”
@@ -15,6 +19,13 @@ pub struct LogRecord {
     pub key: Vec<u8>,   // Key，使用字节数组，因为磁盘不认识字符串
     pub value: Vec<u8>,
     pub  rec_type: RecordType,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct  LogRecordPos {
+    pub file_id: u32, // 文件编号，比如 1 代表 0001.data
+    pub offset: u64,  // 数据在文件中的起始位置 (字节)
+    pub size: u32,    // 这条数据在磁盘上占据的总字节数 (用于精准读取)
 }
 
 impl LogRecord {
@@ -83,49 +94,161 @@ impl LogRecord {
         }))
     }
 }
-fn main() {
-    // 【第一部分：写入数据 (为了确保有数据，我们再写一条新的)】
-    let mut file_append = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("minidb.data")
-        .expect("无法打开文件");
 
-    let new_record = LogRecord {
-        key: "database".as_bytes().to_vec(),
-        value: "minidb".as_bytes().to_vec(),
-        rec_type: RecordType::Normal,
-    };
-    file_append.write_all(&new_record.encode()).unwrap();
+// ================= 2. 数据库引擎核心 =================
+pub struct MiniDB {
+    pub index: HashMap<Vec<u8>, LogRecordPos>,  // 内存索引
+    pub active_file: File,
+    pub active_file_offset: u64,
+}
 
-    // 【第二部分：读取数据 (见证奇迹的时刻)】
-    println!("--- 开始从文件中恢复数据 ---");
-    // 用只读模式打开文件
-    let mut file_read = File::open("minidb.data").expect("无法打卡文件进行读取");
-    let mut count = 0;
+impl MiniDB {
+    // 初始化数据库
+    pub  fn new() -> Self {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("0001.data")
+            .expect("无法打开活跃文件");
 
-    // 写一个死循环，不断地从文件里读数据，直到读出 None (文件末尾)
-    loop {
-        match LogRecord::read_from(&mut file_read) {
-            Ok(Some(record)) => {
-                count += 1;
-                let key_str = String::from_utf8_lossy(&record.key);
-                let val_str = String::from_utf8_lossy(&record.value);
-                println!(
-                    "第 {} 条记录: Key='{}', Value='{}', Type={:?}",
-                    count, key_str, val_str, record.rec_type
-                );
-            }
-            Ok(None) => {
-                println!("--- 文件读取完毕，共恢复了 {} 条记录！ ---", count);
-                break;
-            }
-            Err(e) => {
-                println!("读取文件时发生错误: {:?}", e);
-                break;
-            }
+        MiniDB { 
+            index: HashMap::new(), 
+            active_file: file,
+            active_file_offset: 0,    // ⚠️ 注意：这里简单起见先写 0。如果是真实工程，启动时应该获取 "0001.data" 的实际文件大小作为初始 offset。
         }
     }
+
+    // 写入数据：落盘 + 更新内存索引
+    pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        let record = LogRecord {
+            key: key.clone(),
+            value,
+            rec_type:RecordType::Normal,
+        };
+        
+        // 2. 编码成二进制
+        let encded = record.encode();
+        let size = encded.len() as u32;
+
+        // 3. 追加写入磁盘
+        self.active_file.write_all(&encded).expect("写入文件失败");
+
+        // 4. 构建内存指针（核心！）
+        let pos = LogRecordPos {
+            file_id: 1,
+            offset: self.active_file_offset,
+            size,
+        };
+        // 5. 更新 HashMap 内存索引
+        self.index.insert(key, pos);
+
+        // 6. 移动文件的游标 offset，为下一次写入做准备
+        self.active_file_offset += size as u64;    
+    }
+
+    pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        // 1. 查内存导航仪 (O(1) 速度)
+        // 如果 HashMap 里没有这个 key，说明数据不存在，直接返回 None
+        let pos = match self.index.get(key) {
+            Some(p) => p,
+            None => return None,
+        };
+
+        // 2. 找到对应的文件并打开 (只读模式)
+        // 利用 format! 宏，把 file_id (比如 1) 变成 "0001.data"
+        let file_name = format!("{:04}.data", pos.file_id);
+        let mut file = File::open(file_name).expect("无法打开");
+
+        file.seek(SeekFrom::Start(pos.offset)).expect("游标定位失败");
+
+        // 4. 把这条记录完整地读进内存
+        let mut record_bytes = vec![0u8; pos.size as usize];
+        file.read_exact(&mut record_bytes).expect("读取记录数据失败");
+
+        // 5. 极速拆包提取 Value (黑科技)
+        // 我们知道格式是：[1字节类型] + [4字节Key长] + [4字节Val长] + [Key内容] + [Value内容]
+        // 头部固定是 1 + 4 + 4 = 9 个字节。
+        // 所以 Value 的起始位置刚好是：9 + Key的长度
+        let header_size = 9;
+        let value_start = header_size + key.len();
+        // 利用 Rust 的切片(Slice)语法，直接把 Value 那一段切出来！
+        let value_bytes = record_bytes[value_start..].to_vec();
+
+        Some(value_bytes) // 返回成功找到的 Value
+    }
+
+}
+
+
+// ================= 3. 测试运行 =================
+fn main() {
+    let mut db = MiniDB::new();
+
+    // 插入两条数据 (b"..." 是 Rust 中直接把字符串转为字节数组的简写语法)
+    db.set(b"author".to_vec(),b"lei".to_vec());
+    db.set(b"project".to_vec(), b"minidb".to_vec());
+    db.set(b"status".to_vec(), b"awesome".to_vec());
+    println!("写入完成！");
+
+    println!("\n--- 2. 开始极速查询 ---");
+    if let Some(val) = db.get(b"project") {
+        println!("查询 'project' 成功: {}", String::from_utf8_lossy(&val));
+    }
+
+    if let Some(val) = db.get(b"status") {
+        println!("查询 'status' 成功: {}", String::from_utf8_lossy(&val));
+    }
+
+    // 查询一个不存在的 Key
+    if db.get(b"bug").is_none() {
+        println!("查询 'bug' 结果: 数据不存在 (符合预期)");
+    }
+
+    // println!("数据已成功写入 0001.data 并更新了内存索引！");
+    // println!("此时内存里的 HashMap 导航仪长这样:\n{:#?}", db.index);
+
+    // // 【第一部分：写入数据 (为了确保有数据，我们再写一条新的)】
+    // let mut file_append = OpenOptions::new()
+    //     .create(true)
+    //     .append(true)
+    //     .open("minidb.data")
+    //     .expect("无法打开文件");
+
+    // let new_record = LogRecord {
+    //     key: "database".as_bytes().to_vec(),
+    //     value: "minidb".as_bytes().to_vec(),
+    //     rec_type: RecordType::Normal,
+    // };
+    // file_append.write_all(&new_record.encode()).unwrap();
+
+    // // 【第二部分：读取数据 (见证奇迹的时刻)】
+    // println!("--- 开始从文件中恢复数据 ---");
+    // // 用只读模式打开文件
+    // let mut file_read = File::open("minidb.data").expect("无法打卡文件进行读取");
+    // let mut count = 0;
+
+    // // 写一个死循环，不断地从文件里读数据，直到读出 None (文件末尾)
+    // loop {
+    //     match LogRecord::read_from(&mut file_read) {
+    //         Ok(Some(record)) => {
+    //             count += 1;
+    //             let key_str = String::from_utf8_lossy(&record.key);
+    //             let val_str = String::from_utf8_lossy(&record.value);
+    //             println!(
+    //                 "第 {} 条记录: Key='{}', Value='{}', Type={:?}",
+    //                 count, key_str, val_str, record.rec_type
+    //             );
+    //         }
+    //         Ok(None) => {
+    //             println!("--- 文件读取完毕，共恢复了 {} 条记录！ ---", count);
+    //             break;
+    //         }
+    //         Err(e) => {
+    //             println!("读取文件时发生错误: {:?}", e);
+    //             break;
+    //         }
+    //     }
+    // }
 }
 
 
