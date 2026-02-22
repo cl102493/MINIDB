@@ -110,129 +110,18 @@ impl MiniDB {
         let mut active_file_id = 1;
         let mut active_file_offset = 0;
 
-        // 1. 扫描当前目录，找出所有的 .data 文件
-        let mut file_ids = Vec::new();
-        if let Ok(entries) = fs::read_dir(".") {
-            for entry in entries.flatten() {
-                // 获取文件名 (比如 "0001.data")
-                let file_name = entry.file_name().into_string().unwrap();
-                if file_name.ends_with(".data") {
-                    // 把 ".data" 砍掉，只留前面的数字 "0001"，然后解析成 u32 数字
-                    let id_str = file_name.trim_end_matches(".data");
-                    if let Ok(id) = id_str.parse::<u32>() {
-                        file_ids.push(id);
-                    }
-                }
-            }
-        }
+        // 1. 获取所有排序好的文件 ID
+        let file_ids = Self::get_file_ids();
 
-        // 2. 🌟 极其重要：对文件 ID 进行从小到大的排序！
-        // 这样才能保证先恢复旧数据，再用新数据覆盖它。
-        file_ids.sort();
-
-        // 3. 遍历每一个文件，重放日志重建 HashMap
-        for &file_id in &file_ids {
+        // 2. 遍历文件，加载索引
+        for file_id in file_ids {
             let file_name = format!("{:04}.data", file_id);
             println!("🔄 正在扫盘恢复文件: {}", file_name);
-
-            if let Ok(mut file) = File::open(&file_name) {
-                let mut current_offset = 0;
-                // 循环读取文件里的每一条记录
-                loop {
-                    let mut header = [0u8; 9];
-                    // 尝试读取头部。如果碰到了 UnexpectedEof，说明文件读完了，跳出循环！
-                    match file.read_exact(&mut header) {
-                        Ok(_) => {}
-                        Err(ref e) if  e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                        Err(e) => panic!("恢复数据是读取失败: {}", e),
-                    }
-
-                    let rec_type = header[0];
-                    // 将字节切片转换回 u32 数字 (需要引入 try_into 避免越界报错)
-                    let key_len = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
-                    let val_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
-
-                    // 计算这条数据在磁盘上的总大小
-                    let total_size = (9 + key_len + val_len) as u32;
-
-                     // 读取真实的 Key (因为 HashMap 需要存 Key)
-                    let mut key = vec![0u8; key_len];
-                    file.read_exact(&mut key).expect("读取 Key 失败");
-                    // ⚡️ 黑科技：跳过 Value！
-                    // 我们不需要把 Value 读进内存，直接让文件游标往前跳过 val_len 个字节
-                    file.seek(SeekFrom::Current(val_len as i64)).expect("跳过value失败");
-
-                    if rec_type == 0 {
-                        index.insert(key, LogRecordPos {
-                        file_id: 1,
-                        offset: current_offset,
-                        size: total_size,
-                        });
-                    } else {
-                        index.remove(&key);
-                    }
-                    current_offset += total_size as u64;
-                }
-
-                // 4. 更新活跃文件状态。扫到最后一个文件时，它就是我们的活跃文件！
-                active_file_id = file_id;
-                active_file_offset = current_offset;
-            } 
-
+            
+            // 调用我们拆分出去的单文件解析逻辑
+            active_file_offset = Self::load_index_from_file(file_id, &mut index);
+            active_file_id = file_id;
         }
-
-        // // 1. 尝试以【只读模式】打开文件，用于恢复数据。
-        // // 如果文件不存在（比如第一次运行），这里就不会报错，而是直接跳过恢复逻辑。
-        // if let Ok(mut file) = File::open("0001.data") {
-        //     println!("检测到历史数据,正在创建内存index");
-        //     loop {
-        //         let current_offset = active_file_offset;
-        //         let mut header = [0u8;9];
-
-        //         // 尝试读取头部。如果碰到了 UnexpectedEof，说明文件读完了，跳出循环！
-        //         match file.read_exact(&mut header) {
-        //             Ok(_) => {}
-        //             Err(ref e) if  e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-        //             Err(e) => panic!("恢复数据是读取失败: {}", e),
-        //         }
-
-        //         //解析头部信息
-        //         let rec_type = header[0];
-        //         // 将字节切片转换回 u32 数字 (需要引入 try_into 避免越界报错)
-        //         let key_len = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
-        //         let val_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
-
-        //         // 计算这条数据在磁盘上的总大小
-        //         let total_size = (9 + key_len + val_len) as u32;
-                
-        //         // 读取真实的 Key (因为 HashMap 需要存 Key)
-        //         let mut key = vec![0u8; key_len];
-        //         file.read_exact(&mut key).expect("读取 Key 失败");
-
-        //         // ⚡️ 黑科技：跳过 Value！
-        //         // 我们不需要把 Value 读进内存，直接让文件游标往前跳过 val_len 个字节
-        //         file.seek(SeekFrom::Current(val_len as i64)).expect("跳过value失败");
-
-        //         if rec_type == 0 {
-        //             index.insert(key, LogRecordPos {
-        //                 file_id: 1,
-        //                 offset: current_offset,
-        //                 size: total_size,
-        //             });
-        //         } else {
-        //             index.remove(&key);
-        //         }
-        //         // 更新偏移量，准备读下一条
-        //         active_file_offset += total_size as u64;
-        //     }
-        // }
-
-        // 2. 恢复完成后，我们再以【追加模式】打开文件，准备迎接新的写入
-        // let file = OpenOptions::new()
-        //     .create(true)
-        //     .append(true)
-        //     .open("0001.data")
-        //     .expect("无法打开活跃文件");
 
         println!("✅ 重建完毕！共恢复了 {} 条索引。当前活跃文件是 {:04}.data，偏移量: {}", 
                  index.len(), active_file_id, active_file_offset);
@@ -355,28 +244,74 @@ impl MiniDB {
         self.active_file_offset += size as u64;
     }
 
+    // ==========================================
+    // 辅助方法 1：扫描目录，获取从小到大排序的 File ID
+    // ==========================================
+    fn get_file_ids() -> Vec<u32> {
+        let mut file_ids = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(".") {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name().into_string().unwrap();
+                if file_name.ends_with(".data") {
+                    let id_str = file_name.trim_end_matches(".data");
+                    if let Ok(id) = id_str.parse::<u32>() {
+                        file_ids.push(id);
+                    }
+                }
+            }
+        }
+        file_ids.sort(); // 确保顺序
+        file_ids
+    }
+
+    // ==========================================
+    // 辅助方法 2：解析单个文件，把坐标写入 HashMap，并返回文件的当前 Offset
+    // ==========================================
+    fn load_index_from_file(file_id: u32, index: &mut HashMap<Vec<u8>, LogRecordPos>) -> u64 {
+        let file_name = format!("{:04}.data", file_id);
+        let mut current_offset = 0;
+
+        if let Ok(mut file) = File::open(&file_name) {
+            loop {
+                let mut header = [0u8; 9];
+                match file.read_exact(&mut header) {
+                    Ok(_) => {}
+                    Err(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => panic!("恢复数据时读取失败: {}", e),
+                }
+
+                let rec_type = header[0];
+                let key_len = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+                let val_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+                let total_size = (9 + key_len + val_len) as u32;
+
+                let mut key = vec![0u8; key_len];
+                file.read_exact(&mut key).expect("读取 Key 失败");
+
+                // 跳过 Value
+                file.seek(SeekFrom::Current(val_len as i64)).expect("跳过 Value 失败");
+
+                if rec_type == 0 {
+                    index.insert(key.clone(), LogRecordPos {
+                        file_id,
+                        offset: current_offset,
+                        size: total_size,
+                    });
+                } else {
+                    index.remove(&key);
+                }
+                current_offset += total_size as u64;
+            }
+        }
+        
+        current_offset // 返回这个文件最终扫到了哪个位置
+    }
+
 }
 
 
 // ================= 3. 测试运行 =================
 fn main() {
-    println!("=== 模拟数据库服务断电后重启 ===");
-    // 这里会触发我们刚才写的 read_dir 和 sort 逻辑，去读取你之前留下的 0001, 0002, 0003.data...
-    let mut db = MiniDB::new(); 
-
-    println!("\n=== 跨文件查询测试 ===");
-    // 试试跨越多个文件读取之前的数据 (不用重新 db.set)
-    if let Some(val) = db.get(b"key_2") {
-        println!("读取 key_2 成功: {}", String::from_utf8_lossy(&val));
-    } else {
-        println!("读取 key_2 失败：找不到数据！");
-    }
-
-    if let Some(val) = db.get(b"key_9") {
-        println!("读取 key_9 成功: {}", String::from_utf8_lossy(&val));
-    } else {
-        println!("读取 key_9 失败：找不到数据！");
-    }
     // let mut db = MiniDB::new();
     // println!("--- 开始高频写入数据 ---");
     // for i in 1..10 {
@@ -395,7 +330,26 @@ fn main() {
     // // 试试读取最后一条数据 (它肯定在新文件里)
     // if let Some(val) = db.get(b"key_10") {
     //     println!("读取 key_10 成功: {}", String::from_utf8_lossy(&val));
-    //}   
+    // } 
+
+
+    println!("=== 模拟数据库服务断电后重启 ===");
+    // 这里会触发我们刚才写的 read_dir 和 sort 逻辑，去读取你之前留下的 0001, 0002, 0003.data...
+    let mut db = MiniDB::new(); 
+
+    println!("\n=== 跨文件查询测试 ===");
+    // 试试跨越多个文件读取之前的数据 (不用重新 db.set)
+    if let Some(val) = db.get(b"key_2") {
+        println!("读取 key_2 成功: {}", String::from_utf8_lossy(&val));
+    } else {
+        println!("读取 key_2 失败：找不到数据！");
+    }
+
+    if let Some(val) = db.get(b"key_9") {
+        println!("读取 key_9 成功: {}", String::from_utf8_lossy(&val));
+    } else {
+        println!("读取 key_9 失败：找不到数据！");
+    }  
 }
 
 
