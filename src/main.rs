@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 
@@ -99,6 +99,7 @@ impl LogRecord {
 pub struct MiniDB {
     pub index: HashMap<Vec<u8>, LogRecordPos>,  // 内存索引
     pub active_file: File,
+    pub active_file_id: u32,
     pub active_file_offset: u64,
 }
 
@@ -106,64 +107,147 @@ impl MiniDB {
     // 初始化数据库
     pub  fn new() -> Self {
         let mut  index = HashMap::new();
+        let mut active_file_id = 1;
         let mut active_file_offset = 0;
 
-        // 1. 尝试以【只读模式】打开文件，用于恢复数据。
-        // 如果文件不存在（比如第一次运行），这里就不会报错，而是直接跳过恢复逻辑。
-        if let Ok(mut file) = File::open("0001.data") {
-            println!("检测到历史数据,正在创建内存index");
-            loop {
-                let current_offset = active_file_offset;
-                let mut header = [0u8;9];
-
-                // 尝试读取头部。如果碰到了 UnexpectedEof，说明文件读完了，跳出循环！
-                match file.read_exact(&mut header) {
-                    Ok(_) => {}
-                    Err(ref e) if  e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                    Err(e) => panic!("恢复数据是读取失败: {}", e),
+        // 1. 扫描当前目录，找出所有的 .data 文件
+        let mut file_ids = Vec::new();
+        if let Ok(entries) = fs::read_dir(".") {
+            for entry in entries.flatten() {
+                // 获取文件名 (比如 "0001.data")
+                let file_name = entry.file_name().into_string().unwrap();
+                if file_name.ends_with(".data") {
+                    // 把 ".data" 砍掉，只留前面的数字 "0001"，然后解析成 u32 数字
+                    let id_str = file_name.trim_end_matches(".data");
+                    if let Ok(id) = id_str.parse::<u32>() {
+                        file_ids.push(id);
+                    }
                 }
-
-                //解析头部信息
-                let rec_type = header[0];
-                // 将字节切片转换回 u32 数字 (需要引入 try_into 避免越界报错)
-                let key_len = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
-                let val_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
-
-                // 计算这条数据在磁盘上的总大小
-                let total_size = (9 + key_len + val_len) as u32;
-                
-                // 读取真实的 Key (因为 HashMap 需要存 Key)
-                let mut key = vec![0u8; key_len];
-                file.read_exact(&mut key).expect("读取 Key 失败");
-
-                // ⚡️ 黑科技：跳过 Value！
-                // 我们不需要把 Value 读进内存，直接让文件游标往前跳过 val_len 个字节
-                file.seek(SeekFrom::Current(val_len as i64)).expect("跳过value失败");
-
-                if rec_type == 0 {
-                    index.insert(key, LogRecordPos {
-                        file_id: 1,
-                        offset: current_offset,
-                        size: total_size,
-                    });
-                } else {
-                    index.remove(&key);
-                }
-                // 更新偏移量，准备读下一条
-                active_file_offset += total_size as u64;
             }
         }
 
+        // 2. 🌟 极其重要：对文件 ID 进行从小到大的排序！
+        // 这样才能保证先恢复旧数据，再用新数据覆盖它。
+        file_ids.sort();
+
+        // 3. 遍历每一个文件，重放日志重建 HashMap
+        for &file_id in &file_ids {
+            let file_name = format!("{:04}.data", file_id);
+            println!("🔄 正在扫盘恢复文件: {}", file_name);
+
+            if let Ok(mut file) = File::open(&file_name) {
+                let mut current_offset = 0;
+                // 循环读取文件里的每一条记录
+                loop {
+                    let mut header = [0u8; 9];
+                    // 尝试读取头部。如果碰到了 UnexpectedEof，说明文件读完了，跳出循环！
+                    match file.read_exact(&mut header) {
+                        Ok(_) => {}
+                        Err(ref e) if  e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                        Err(e) => panic!("恢复数据是读取失败: {}", e),
+                    }
+
+                    let rec_type = header[0];
+                    // 将字节切片转换回 u32 数字 (需要引入 try_into 避免越界报错)
+                    let key_len = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+                    let val_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+
+                    // 计算这条数据在磁盘上的总大小
+                    let total_size = (9 + key_len + val_len) as u32;
+
+                     // 读取真实的 Key (因为 HashMap 需要存 Key)
+                    let mut key = vec![0u8; key_len];
+                    file.read_exact(&mut key).expect("读取 Key 失败");
+                    // ⚡️ 黑科技：跳过 Value！
+                    // 我们不需要把 Value 读进内存，直接让文件游标往前跳过 val_len 个字节
+                    file.seek(SeekFrom::Current(val_len as i64)).expect("跳过value失败");
+
+                    if rec_type == 0 {
+                        index.insert(key, LogRecordPos {
+                        file_id: 1,
+                        offset: current_offset,
+                        size: total_size,
+                        });
+                    } else {
+                        index.remove(&key);
+                    }
+                    current_offset += total_size as u64;
+                }
+
+                // 4. 更新活跃文件状态。扫到最后一个文件时，它就是我们的活跃文件！
+                active_file_id = file_id;
+                active_file_offset = current_offset;
+            } 
+
+        }
+
+        // // 1. 尝试以【只读模式】打开文件，用于恢复数据。
+        // // 如果文件不存在（比如第一次运行），这里就不会报错，而是直接跳过恢复逻辑。
+        // if let Ok(mut file) = File::open("0001.data") {
+        //     println!("检测到历史数据,正在创建内存index");
+        //     loop {
+        //         let current_offset = active_file_offset;
+        //         let mut header = [0u8;9];
+
+        //         // 尝试读取头部。如果碰到了 UnexpectedEof，说明文件读完了，跳出循环！
+        //         match file.read_exact(&mut header) {
+        //             Ok(_) => {}
+        //             Err(ref e) if  e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+        //             Err(e) => panic!("恢复数据是读取失败: {}", e),
+        //         }
+
+        //         //解析头部信息
+        //         let rec_type = header[0];
+        //         // 将字节切片转换回 u32 数字 (需要引入 try_into 避免越界报错)
+        //         let key_len = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+        //         let val_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+
+        //         // 计算这条数据在磁盘上的总大小
+        //         let total_size = (9 + key_len + val_len) as u32;
+                
+        //         // 读取真实的 Key (因为 HashMap 需要存 Key)
+        //         let mut key = vec![0u8; key_len];
+        //         file.read_exact(&mut key).expect("读取 Key 失败");
+
+        //         // ⚡️ 黑科技：跳过 Value！
+        //         // 我们不需要把 Value 读进内存，直接让文件游标往前跳过 val_len 个字节
+        //         file.seek(SeekFrom::Current(val_len as i64)).expect("跳过value失败");
+
+        //         if rec_type == 0 {
+        //             index.insert(key, LogRecordPos {
+        //                 file_id: 1,
+        //                 offset: current_offset,
+        //                 size: total_size,
+        //             });
+        //         } else {
+        //             index.remove(&key);
+        //         }
+        //         // 更新偏移量，准备读下一条
+        //         active_file_offset += total_size as u64;
+        //     }
+        // }
+
         // 2. 恢复完成后，我们再以【追加模式】打开文件，准备迎接新的写入
+        // let file = OpenOptions::new()
+        //     .create(true)
+        //     .append(true)
+        //     .open("0001.data")
+        //     .expect("无法打开活跃文件");
+
+        println!("✅ 重建完毕！共恢复了 {} 条索引。当前活跃文件是 {:04}.data，偏移量: {}", 
+                 index.len(), active_file_id, active_file_offset);
+        
+        let active_file_name = format!("{:04}.data", active_file_id);
         let file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open("0001.data")
+            .open(&active_file_name)
             .expect("无法打开活跃文件");
 
         MiniDB { 
             index, 
             active_file: file,
+            active_file_id: 1,
             active_file_offset,   
         }
     }
@@ -180,12 +264,31 @@ impl MiniDB {
         let encded = record.encode();
         let size = encded.len() as u32;
 
+        const MAX_FILE_SIZE: u64 = 100;
+
+        if self.active_file_offset + (size as u64) > MAX_FILE_SIZE {
+            // 1. 编号加 1
+            self.active_file_id += 1;
+            let new_file_name = format!("{:04}.data", self.active_file_id);
+
+            // 2. 创建并打开新文件，直接替换掉旧的 active_file
+            // (Rust 会自动帮我们安全地关闭旧文件)
+            self.active_file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&new_file_name)
+                .expect("无法创建新的活跃文件");
+
+            self.active_file_offset = 0;
+            println!("📁 触发文件切分！当前活跃文件切换至: {}", new_file_name);
+        }
+
         // 3. 追加写入磁盘
         self.active_file.write_all(&encded).expect("写入文件失败");
 
         // 4. 构建内存指针（核心！）
         let pos = LogRecordPos {
-            file_id: 1,
+            file_id: self.active_file_id,
             offset: self.active_file_offset,
             size,
         };
@@ -257,89 +360,42 @@ impl MiniDB {
 
 // ================= 3. 测试运行 =================
 fn main() {
-    let mut db = MiniDB::new();
+    println!("=== 模拟数据库服务断电后重启 ===");
+    // 这里会触发我们刚才写的 read_dir 和 sort 逻辑，去读取你之前留下的 0001, 0002, 0003.data...
+    let mut db = MiniDB::new(); 
 
-    // 插入两条数据 (b"..." 是 Rust 中直接把字符串转为字节数组的简写语法)
-    // db.set(b"author".to_vec(),b"lei".to_vec());
-    // db.set(b"project".to_vec(), b"minidb".to_vec());
-    // db.set(b"status".to_vec(), b"awesome".to_vec());
-    // println!("写入完成！");
-
-    println!("\n--- 1. 写入一条新数据 ---");
-    db.set(b"temp_key".to_vec(), b"I will be deleted soon".to_vec());
-
-    // 验证写入成功
-    if let Some(val) = db.get(b"temp_key") {
-        println!("✅ 写入成功，查询结果: {}", String::from_utf8_lossy(&val));
+    println!("\n=== 跨文件查询测试 ===");
+    // 试试跨越多个文件读取之前的数据 (不用重新 db.set)
+    if let Some(val) = db.get(b"key_2") {
+        println!("读取 key_2 成功: {}", String::from_utf8_lossy(&val));
+    } else {
+        println!("读取 key_2 失败：找不到数据！");
     }
 
-    println!("\n--- 2. 执行删除操作 ---");
-    db.delete(b"temp_key");
-    println!("墓碑已写入磁盘，内存缓存已清除。");
-
-    println!("\n--- 2. 开始极速查询 ---");
-    if let Some(val) = db.get(b"project") {
-        println!("查询 'project' 成功: {}", String::from_utf8_lossy(&val));
+    if let Some(val) = db.get(b"key_9") {
+        println!("读取 key_9 成功: {}", String::from_utf8_lossy(&val));
+    } else {
+        println!("读取 key_9 失败：找不到数据！");
     }
-
-    if let Some(val) = db.get(b"status") {
-        println!("查询 'status' 成功: {}", String::from_utf8_lossy(&val));
-    }
-
-    // 查询一个不存在的 Key
-    if db.get(b"bug").is_none() {
-        println!("查询 'bug' 结果: 数据不存在 (符合预期)");
-    }
-
-    if db.get(b"temp_key").is_none() {
-        println!("🚫 查询结果: 数据不存在 (符合预期！它已经被彻底删除了)");
-    }
-
-    // println!("数据已成功写入 0001.data 并更新了内存索引！");
-    // println!("此时内存里的 HashMap 导航仪长这样:\n{:#?}", db.index);
-
-    // // 【第一部分：写入数据 (为了确保有数据，我们再写一条新的)】
-    // let mut file_append = OpenOptions::new()
-    //     .create(true)
-    //     .append(true)
-    //     .open("minidb.data")
-    //     .expect("无法打开文件");
-
-    // let new_record = LogRecord {
-    //     key: "database".as_bytes().to_vec(),
-    //     value: "minidb".as_bytes().to_vec(),
-    //     rec_type: RecordType::Normal,
-    // };
-    // file_append.write_all(&new_record.encode()).unwrap();
-
-    // // 【第二部分：读取数据 (见证奇迹的时刻)】
-    // println!("--- 开始从文件中恢复数据 ---");
-    // // 用只读模式打开文件
-    // let mut file_read = File::open("minidb.data").expect("无法打卡文件进行读取");
-    // let mut count = 0;
-
-    // // 写一个死循环，不断地从文件里读数据，直到读出 None (文件末尾)
-    // loop {
-    //     match LogRecord::read_from(&mut file_read) {
-    //         Ok(Some(record)) => {
-    //             count += 1;
-    //             let key_str = String::from_utf8_lossy(&record.key);
-    //             let val_str = String::from_utf8_lossy(&record.value);
-    //             println!(
-    //                 "第 {} 条记录: Key='{}', Value='{}', Type={:?}",
-    //                 count, key_str, val_str, record.rec_type
-    //             );
-    //         }
-    //         Ok(None) => {
-    //             println!("--- 文件读取完毕，共恢复了 {} 条记录！ ---", count);
-    //             break;
-    //         }
-    //         Err(e) => {
-    //             println!("读取文件时发生错误: {:?}", e);
-    //             break;
-    //         }
-    //     }
+    // let mut db = MiniDB::new();
+    // println!("--- 开始高频写入数据 ---");
+    // for i in 1..10 {
+    //     let key = format!("key_{}", i);
+    //     let value = format!("这是一段比较长的测试数据，用来快速撑爆100字节的限制_编号_{}", i);
+        
+    //     db.set(key.into_bytes(), value.into_bytes());
     // }
+
+    // println!("--- 写入完成 ---");
+    // println!("\n--- 测试跨文件读取 ---");
+    // // 试试读取第一条数据 (它肯定在旧文件里)
+    // if let Some(val) = db.get(b"key_1") {
+    //     println!("读取 key_1 成功: {}", String::from_utf8_lossy(&val));
+    // }
+    // // 试试读取最后一条数据 (它肯定在新文件里)
+    // if let Some(val) = db.get(b"key_10") {
+    //     println!("读取 key_10 成功: {}", String::from_utf8_lossy(&val));
+    //}   
 }
 
 
