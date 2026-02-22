@@ -105,6 +105,56 @@ pub struct MiniDB {
 impl MiniDB {
     // 初始化数据库
     pub  fn new() -> Self {
+        let mut  index = HashMap::new();
+        let mut active_file_offset = 0;
+
+        // 1. 尝试以【只读模式】打开文件，用于恢复数据。
+        // 如果文件不存在（比如第一次运行），这里就不会报错，而是直接跳过恢复逻辑。
+        if let Ok(mut file) = File::open("0001.data") {
+            println!("检测到历史数据,正在创建内存index");
+            loop {
+                let current_offset = active_file_offset;
+                let mut header = [0u8;9];
+
+                // 尝试读取头部。如果碰到了 UnexpectedEof，说明文件读完了，跳出循环！
+                match file.read_exact(&mut header) {
+                    Ok(_) => {}
+                    Err(ref e) if  e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => panic!("恢复数据是读取失败: {}", e),
+                }
+
+                //解析头部信息
+                let rec_type = header[0];
+                // 将字节切片转换回 u32 数字 (需要引入 try_into 避免越界报错)
+                let key_len = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+                let val_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+
+                // 计算这条数据在磁盘上的总大小
+                let total_size = (9 + key_len + val_len) as u32;
+                
+                // 读取真实的 Key (因为 HashMap 需要存 Key)
+                let mut key = vec![0u8; key_len];
+                file.read_exact(&mut key).expect("读取 Key 失败");
+
+                // ⚡️ 黑科技：跳过 Value！
+                // 我们不需要把 Value 读进内存，直接让文件游标往前跳过 val_len 个字节
+                file.seek(SeekFrom::Current(val_len as i64)).expect("跳过value失败");
+
+                if rec_type == 0 {
+                    index.insert(key, LogRecordPos {
+                        file_id: 1,
+                        offset: current_offset,
+                        size: total_size,
+                    });
+                } else {
+                    index.remove(&key);
+                }
+                // 更新偏移量，准备读下一条
+                active_file_offset += total_size as u64;
+            }
+        }
+
+        // 2. 恢复完成后，我们再以【追加模式】打开文件，准备迎接新的写入
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -112,9 +162,9 @@ impl MiniDB {
             .expect("无法打开活跃文件");
 
         MiniDB { 
-            index: HashMap::new(), 
+            index, 
             active_file: file,
-            active_file_offset: 0,    // ⚠️ 注意：这里简单起见先写 0。如果是真实工程，启动时应该获取 "0001.data" 的实际文件大小作为初始 offset。
+            active_file_offset,   
         }
     }
 
@@ -185,10 +235,10 @@ fn main() {
     let mut db = MiniDB::new();
 
     // 插入两条数据 (b"..." 是 Rust 中直接把字符串转为字节数组的简写语法)
-    db.set(b"author".to_vec(),b"lei".to_vec());
-    db.set(b"project".to_vec(), b"minidb".to_vec());
-    db.set(b"status".to_vec(), b"awesome".to_vec());
-    println!("写入完成！");
+    // db.set(b"author".to_vec(),b"lei".to_vec());
+    // db.set(b"project".to_vec(), b"minidb".to_vec());
+    // db.set(b"status".to_vec(), b"awesome".to_vec());
+    // println!("写入完成！");
 
     println!("\n--- 2. 开始极速查询 ---");
     if let Some(val) = db.get(b"project") {
