@@ -227,6 +227,31 @@ impl MiniDB {
         Some(value_bytes) // 返回成功找到的 Value
     }
 
+    pub fn delete(&mut self, key: &[u8]) {
+        // 1. 如果内存index里根本没有这个 key，说明本来就不存在，直接返回即可
+        if !self.index.contains_key(key) {
+            return;
+        }
+
+        // 2. 构造一条特殊的 Tombstone (墓碑) 记录
+        let record = LogRecord {
+            key: key.to_vec(),
+            value: vec![],
+            rec_type: RecordType::Deleted,
+        };
+        // 3. 编码成二进制
+        let encoded = record.encode();
+        let size = encoded.len() as u32;
+        // 4. 追加写入磁盘文件
+        self.active_file.write(&encoded).expect("写入删除失败1");
+
+        // 5. 最重要的一步：从内存的 HashMap 中把这个 Key 删掉！
+        self.index.remove(key);
+
+        // 6. 移动文件的游标 offset，为下一次写入做准备
+        self.active_file_offset += size as u64;
+    }
+
 }
 
 
@@ -240,6 +265,18 @@ fn main() {
     // db.set(b"status".to_vec(), b"awesome".to_vec());
     // println!("写入完成！");
 
+    println!("\n--- 1. 写入一条新数据 ---");
+    db.set(b"temp_key".to_vec(), b"I will be deleted soon".to_vec());
+
+    // 验证写入成功
+    if let Some(val) = db.get(b"temp_key") {
+        println!("✅ 写入成功，查询结果: {}", String::from_utf8_lossy(&val));
+    }
+
+    println!("\n--- 2. 执行删除操作 ---");
+    db.delete(b"temp_key");
+    println!("墓碑已写入磁盘，内存缓存已清除。");
+
     println!("\n--- 2. 开始极速查询 ---");
     if let Some(val) = db.get(b"project") {
         println!("查询 'project' 成功: {}", String::from_utf8_lossy(&val));
@@ -252,6 +289,10 @@ fn main() {
     // 查询一个不存在的 Key
     if db.get(b"bug").is_none() {
         println!("查询 'bug' 结果: 数据不存在 (符合预期)");
+    }
+
+    if db.get(b"temp_key").is_none() {
+        println!("🚫 查询结果: 数据不存在 (符合预期！它已经被彻底删除了)");
     }
 
     // println!("数据已成功写入 0001.data 并更新了内存索引！");
