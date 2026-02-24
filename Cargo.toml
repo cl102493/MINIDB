@@ -2,7 +2,20 @@
 name = "minidb"
 version = "0.1.0"
 edition = "2021"
+default-run = "minidb"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+build = "build.rs"
 
 [dependencies]
+# 1. tonic: 我们的核心 gRPC 框架
+tonic = "0.10"
+# 2. prost: 负责把 Protobuf 数据结构序列化为高效的二进制
+prost = "0.12"
+# 3. tokio: Rust 工业级异步运行时（因为网络 I/O 是异步的）
+tokio = { version = "1.32", features = ["macros", "rt-multi-thread"] }
+rand = "0.8"
+
+[build-dependencies]
+# 在编译阶段使用 tonic-build 来自动把 .proto 文件翻译成 Rust 代码
+tonic-build = "0.10"

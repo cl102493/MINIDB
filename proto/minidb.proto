@@ -1,0 +1,89 @@
+// proto/minidb.proto
+syntax = "proto3";
+
+// 定义包名，防止命名冲突
+package minidb;
+
+// =====================================
+// 1. 定义网络传输的数据结构 (Messages)
+// =====================================
+
+// Get 操作的请求和响应
+message GetRequest {
+    bytes key = 1;
+}
+
+message GetResponse {
+    bool found = 1;
+    bytes value = 2;
+}
+
+// Set 操作的请求和响应
+message SetRequest {
+    bytes key = 1;
+    bytes value = 2;
+}
+
+message SetResponse {
+    bool success = 1;
+}
+
+// Delete 操作的请求和响应
+message DeleteRequest {
+    bytes key = 1;
+}
+
+message DeleteResponse {
+    bool success = 1;
+}
+
+// =====================================
+// 3. Raft 分布式共识协议相关 (新增)
+// =====================================
+// 候选人拉票时的请求参数
+message RequestVoteArgs {
+    uint64 term = 1;        // 候选人的当前任期号 (比如第 2 届)
+    uint32 candidate_id = 2;   // 候选人的节点 ID (比如节点 1)
+
+    // (下面两个字段是下下周“日志复制”用来比对谁的数据更新的，我们先留着占位)
+    uint64 last_log_index = 3;
+    uint64 last_log_term = 4;
+}
+// 群众给候选人的投票回复
+message RequestVoteReply {
+    uint64 term = 1;    // 群众的当前任期号 (防忽悠机制：如果群众任期比你高，会直接拒绝你)
+    bool vote_granted = 2;
+}
+// =====================================
+// 4. Raft 心跳与日志同步 (AppendEntries)
+// =====================================
+
+// Leader 发送心跳或同步数据的请求
+message AppendEntriesArgs {
+    uint64 term = 1;         // Leader 的当前任期 (告诉群众我是哪一届的)
+    uint32 leader_id = 2;    // Leader 的 ID (告诉群众我是谁，以后客户端的写请求请转发给我)
+    
+    // (真实的 Raft 这里还会带上一大串日志数据，目前作为纯心跳，我们先省略)
+}
+
+// 群众收到心跳后的回复
+message AppendEntriesReply {
+    uint64 term = 1;         // 群众的当前任期
+    bool success = 2;        // 是否承认你的 Leader 地位？
+}
+
+
+// =====================================
+// 2. 定义可以通过网络调用的服务 (Service)
+// =====================================
+service MiniDbService {
+    // 定义三个远程过程调用 (RPC) 方法
+    rpc Get(GetRequest) returns (GetResponse);
+    rpc Set(SetRequest) returns (SetResponse);
+    rpc Delete(DeleteRequest) returns (DeleteResponse);
+
+    // 新增这个拉票接口！
+    rpc RequestVote(RequestVoteArgs) returns (RequestVoteReply);
+    // 新增这个心跳/日志追加接口！
+    rpc AppendEntries(AppendEntriesArgs) returns (AppendEntriesReply);
+}
