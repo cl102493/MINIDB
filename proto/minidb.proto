@@ -57,13 +57,16 @@ message RequestVoteReply {
 // =====================================
 // 4. Raft 心跳与日志同步 (AppendEntries)
 // =====================================
-
 // Leader 发送心跳或同步数据的请求
 message AppendEntriesArgs {
     uint64 term = 1;         // Leader 的当前任期 (告诉群众我是哪一届的)
     uint32 leader_id = 2;    // Leader 的 ID (告诉群众我是谁，以后客户端的写请求请转发给我)
     
     // (真实的 Raft 这里还会带上一大串日志数据，目前作为纯心跳，我们先省略)
+    // 这就是 Leader 夹带的私货！(repeated 表示这是一个数组)
+    repeated ProtoLogEntry entries = 3;
+    // 新增：Leader 告诉大家，目前最高生效(可执行)的日志索引是多少
+    uint64 leader_commit = 4;
 }
 
 // 群众收到心跳后的回复
@@ -72,6 +75,14 @@ message AppendEntriesReply {
     bool success = 2;        // 是否承认你的 Leader 地位？
 }
 
+// 在网络中传输的单条日志结构
+message ProtoLogEntry {
+    uint64 term = 1;
+    uint64 index = 2;
+    string command_type = 3;
+    bytes key = 4;
+    bytes value = 5;
+}
 
 // =====================================
 // 2. 定义可以通过网络调用的服务 (Service)

@@ -10,7 +10,7 @@ use std::io::{self, Write};// 引入输入输出库
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. 建立与服务器的 gRPC 网络连接 (注意这里需要加上 http:// 前缀)
-    let mut client = match MiniDbServiceClient::connect("http://127.0.0.1:9527").await {
+    let mut client = match MiniDbServiceClient::connect("http://127.0.0.1:9529").await {
         Ok(c) => c,
         Err(e) => {
             println!("❌ 连接服务器失败，请确认服务端是否已启动！错误: {}",  e);

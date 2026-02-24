@@ -10,7 +10,7 @@ use std::time::Instant; // 👈 新增：用来计算时间
 use tonic::{transport::Server, Request, Response, Status};
 
 pub mod raft; // 告诉 Rust 编译器我们要使用刚才新建的 raft.rs 模块
-use raft::{RaftNode, Role}; // 引入相关的结构体和枚举
+use raft::{RaftNode, Role, LogEntry}; // 引入相关的结构体和枚举
 
 use pb::mini_db_service_client::MiniDbServiceClient; // 让服务端也能当客户端发请求
 
@@ -584,14 +584,22 @@ async fn run_heartbeat_timer(raft_state: Arc<Mutex<RaftNode>>) {
         // 💓 心跳间隔必须比选举超时 (150ms) 短得多，通常设定为 50ms
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
-        let (my_id, current_term, is_leader) = {
+      let (my_id, current_term, is_leader, my_logs, my_commit_index) = { // 👈 多拿一个 commit_index
             let node = raft_state.lock().unwrap();
-            (node.id, node.current_term, node.role == Role::Leader)
+            (node.id, node.current_term, node.role == Role::Leader, node.log.clone(), node.commit_index) 
         };
 
         if !is_leader {
             continue; // 不是 Leader 就乖乖睡觉，没资格发心跳
         }
+        // 2. 把我们内部的 raft::LogEntry 翻译成网络协议的 pb::ProtoLogEntry
+        let pb_entries: Vec<pb::ProtoLogEntry> = my_logs.into_iter().map(|e| pb::ProtoLogEntry {
+            term: e.term,
+            index: e.index,
+            command_type: e.command_type,
+            key: e.key,
+            value: e.value,
+        }).collect();
 
         // 只有 Leader 会走到这里！向全网展示天威！
         for item in &cluster_addrs {
@@ -601,18 +609,55 @@ async fn run_heartbeat_timer(raft_state: Arc<Mutex<RaftNode>>) {
             let req_term = current_term;                 
 
             if target_node_id == req_my_id { continue; }
+            let req_entries = pb_entries.clone(); // 给每个群众都复印一份
 
             tokio::spawn(async move {
                 if let Ok(mut client) = pb::mini_db_service_client::MiniDbServiceClient::connect(addr_string).await {
                     let req = tonic::Request::new(pb::AppendEntriesArgs {
                         term: req_term,
                         leader_id: req_my_id,
+                        entries: req_entries,
+                        leader_commit: my_commit_index,
                     });
                     
                     // 发送心跳包！(这里我们暂时不在乎群众的回复，只要发过去就能镇压他们)
                     let _ = client.append_entries(req).await;
                 }
             });
+        }
+    }
+}
+// ==========================================
+// 👑 Raft 终极齿轮：状态机应用器 (真正写入物理硬盘)
+// ==========================================
+async fn run_state_machine_applier(raft_state: Arc<Mutex<RaftNode>>, db_state: Arc<Mutex<MiniDB>>) {
+    loop {
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await; // 每 10 毫秒检查一次
+
+        // 1. 锁住 Raft 状态机，看看有没有还没执行的圣旨
+        let (commit_index, last_applied) = {
+            let node = raft_state.lock().unwrap();
+            (node.commit_index, node.last_applied)
+        };
+
+        // 2. 如果有！开始干活！
+        if commit_index > last_applied {
+            // 把需要执行的日志找出来 (因为 index 是从 1 开始的，所以数组下标要 -1)
+            let log_to_apply = {
+                let node = raft_state.lock().unwrap();
+                node.log[(last_applied) as usize].clone()
+            };
+
+            // 3. 拿到我们第 1 个月写的单机引擎的锁！真正写盘！
+            let mut db = db_state.lock().unwrap();
+            if log_to_apply.command_type == "SET" {
+                db.set(log_to_apply.key.clone(), log_to_apply.value.clone());
+                println!("💿 [状态机] 物理写盘成功！(Index: {}, 执行 SET 命令)", log_to_apply.index);
+            }
+
+            // 4. 更新我已经执行过的进度
+            let mut node = raft_state.lock().unwrap();
+            node.last_applied += 1;
         }
     }
 }
@@ -631,16 +676,43 @@ pub struct MyMiniDbService {
 // 使用 tonic 的宏，实现我们在 proto 中定义的三个 RPC 方法
 #[tonic::async_trait]
 impl MiniDbService for MyMiniDbService {
-    // 1. 处理网络过来的 Set 请求
+   // ==========================================
+    // 👑 客户端写请求入口 (两阶段提交的第 1 阶段)
+    // ==========================================
     async fn set(&self, request: Request<SetRequest>) -> Result<Response<SetResponse>, Status> {
         let req = request.into_inner();  // 解包拿到真实数据
+        // 1. 获取Raft状态锁
+        let mut node = self.raft.lock().unwrap();
 
-        // 【核心操作】：上锁！获取 MiniDB 的可变访问权
-        let mut db = self.db.lock().unwrap();
+        //2. 身份核验：只有 Leader 才有资格接客！
+        if node.role != Role::Leader {
+            println!("🚫 拒绝写请求：我只是个群众 (节点 {})，请去找 Leader！", node.id);
+            // 返回 gRPC 标准错误码 FailedPrecondition，告诉客户端找错人了
+            return Err(Status::failed_precondition("我不是 Leader，请去寻找真正的王！"));
+        }
 
-        // 调用我们自己写的单机引擎的 set 方法
-        db.set(req.key, req.value);
-        // 锁会在这个作用域结束时自动释放 (Rust 的 RAII 机制)
+        // 3. 我是 Leader！把客户端的命令抄写进我的小本本 (Log) 里
+        let new_log_index = node.log.len() as u64 + 1; // 日志序号从 1 开始
+        let entry = LogEntry {
+            term: node.current_term,
+            index: new_log_index,
+            command_type: "SET".to_string(),
+            key: req.key.clone(),
+            value: req.value.clone(),
+        };
+
+        // 追加到数组末尾
+        node.log.push(entry);
+        node.commit_index = new_log_index;
+
+        println!("📝 [Leader {}] 接收客户端 SET 请求，已记录到小本本 (Index: {}, Term: {})", 
+                 node.id, new_log_index, node.current_term);
+        
+        // ⚠️ 极其重要：你看这里！我们把之前 db.set() 的代码删掉了！
+        // 真正的 Raft 此时必须【阻塞等待】，直到这条日志通过心跳发给群众，并且收到过半数的赞成票，
+        // 才能真正调用 db.set() 写入硬盘并返回给客户端。
+        
+        // 但为了先验证第一步，我们暂时先放行，直接返回 OK
         Ok(Response::new(SetResponse { success: true }))        
     }
 
@@ -683,23 +755,42 @@ impl MiniDbService for MyMiniDbService {
     }
 
     // ==========================================
-    // 5. 群众收到心跳的反应
+    // 👑 群众收到心跳的反应 (两阶段提交的第 1 阶段)
     // ==========================================
     async fn append_entries(&self, request: Request<AppendEntriesArgs>) -> Result<Response<AppendEntriesReply>, Status> {
         let req = request.into_inner();
         let mut node = self.raft.lock().unwrap();
         
-        // 听到 Leader 的心跳了！赶紧下跪，重置定时器！
-        node.last_heartbeat = Instant::now(); 
-        
-        // 如果我之前是 Candidate (甚至是个过气的 Leader)，立刻退位变成群众
-        if node.role != Role::Follower {
-            println!("🙇 听到 Leader {} 的心跳，放弃暴动，回归群众！", req.leader_id);
-            node.role = Role::Follower;
-        }
-        
-        // 乖乖跟进 Leader 的最新任期
+        node.last_heartbeat = std::time::Instant::now(); 
+        if node.role != Role::Follower { node.role = Role::Follower; }
         node.current_term = req.term; 
+
+        // 👇 新增核心逻辑：抄写 Leader 的日志！
+        // 简单粗暴版：如果 Leader 发来了日志，我就清空自己的，完全以 Leader 的为准！
+        if !req.entries.is_empty() {
+            // 只有当日志真的有变化时，我们才打印日志，避免每 50ms 疯狂刷屏
+            if node.log.len() != req.entries.len() {
+                println!("📥 收到 Leader {} 传来的 {} 条最新日志！正在同步到本地小本本...", 
+                         req.leader_id, req.entries.len());
+                
+                node.log.clear(); // 撕掉旧本子
+                for e in req.entries {
+                    node.log.push(LogEntry {
+                        term: e.term,
+                        index: e.index,
+                        command_type: e.command_type,
+                        key: e.key,
+                        value: e.value,
+                    });
+                }
+                println!("✅ 日志同步完成！当前本地共有 {} 条未提交命令。", node.log.len());
+            }
+        }
+        // 👇 群众听令：如果 Leader 说有新的生效命令，我也赶紧盖章！
+        if req.leader_commit > node.commit_index {
+            // 取 Leader 的印章和我自己小本本长度的较小值 (防止越界)
+            node.commit_index = std::cmp::min(req.leader_commit, node.log.len() as u64);
+        }
 
         Ok(Response::new(AppendEntriesReply {
             term: node.current_term,
@@ -746,6 +837,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(async move {
         run_heartbeat_timer(heartbeat_raft_ref).await;
     });
+
+    // 👇 启动状态机应用器！把 raft 和 db 连在一起！
+    let applier_raft_ref = shared_raft.clone();
+    let applier_db_ref = shared_db.clone();
+    tokio::spawn(async move {
+        run_state_machine_applier(applier_raft_ref, applier_db_ref).await;
+    });
+
+    println!("🚀 MiniDB (Raft 节点 {}) 服务端正在监听: {}", node_id, addr);
 
     let service = MyMiniDbService { 
         db: shared_db,
